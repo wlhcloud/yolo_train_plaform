@@ -30,6 +30,13 @@ class RoadSurveyApp {
     const action = (id, fn) =>
       this.$(id).addEventListener("click", () => this.guard(fn));
     action("newTask", () => this.newTask());
+    action("uploadSurveyModel", () => this.$("surveyModelFile").click());
+    this.$("surveyModelFile").addEventListener("change", () => this.guard(() => this.uploadModel()));
+    this.$("trackingMode").addEventListener("change", () => {
+      const legacy = this.$("trackingMode").value === "legacy";
+      this.$("trackingLostSeconds").disabled = legacy;
+      this.$("trackingLostSeconds").value = legacy ? 1 : 3;
+    });
     action("discover", () => this.discover());
     action("saveTask", () => this.save());
     action("scanTask", async () => {
@@ -80,13 +87,39 @@ class RoadSurveyApp {
     });
     this.$("closeRegion").onclick = () => this.$("regionDialog").close();
     action("loadFrame", () => this.loadFrame());
+    this.$("regionSegment").onchange = () => this.guard(() => this.chooseRegionSegment(Number(this.$("regionSegment").value)));
+    this.$("regionSegmentName").oninput = () => {
+      this.editSegments[this.editSegmentIndex].name = this.$("regionSegmentName").value;
+    };
+    action("splitRegionSegment", async () => {
+      const segment = this.editSegments[this.editSegmentIndex];
+      const files = this.regionFiles;
+      const index = Number(this.$("frameFile").value);
+      const first = files.findIndex(f => f.path === segment.start_file);
+      if (index <= first) throw Error("请选择本段第二个或后面的视频作为新段起点");
+      const next = { ...structuredClone(segment), id: this.newRegionSegmentId(), name: `取景${this.editSegments.length + 1}`, start_file: files[index].path };
+      segment.end_file = files[index - 1].path;
+      this.editSegments.splice(this.editSegmentIndex + 1, 0, next);
+      await this.chooseRegionSegment(this.editSegmentIndex + 1);
+      this.$("drawingHint").textContent = "新段暂时复制了原区域，请对照新取景重新画框后保存。";
+    });
+    action("mergeRegionSegment", async () => {
+      if (this.editSegments.length <= 1) throw Error("至少保留一个画面分段");
+      const index = this.editSegmentIndex;
+      const segment = this.editSegments[index];
+      if (index) this.editSegments[index - 1].end_file = segment.end_file;
+      else this.editSegments[1].start_file = segment.start_file;
+      this.editSegments.splice(index, 1);
+      await this.chooseRegionSegment(Math.max(0, index - 1));
+    });
     this.$("regionRole").onchange = () => {
       this.mode = null;
       this.updateCountMode();
       this.drawCanvas();
     };
     this.$("regionCountMode").onchange = () => {
-      this.region().mode = this.$("regionCountMode").value;
+      const mode = this.$("regionCountMode").value;
+      if (this.editRegions[this.$("regionRole").value] || mode === "line") this.region().mode = mode;
       this.updateCountMode();
       this.drawCanvas();
     };
@@ -125,6 +158,11 @@ class RoadSurveyApp {
       this.mode = null;
       this.drawCanvas();
     });
+    action("reverseArrow", () => {
+      if (this.region().arrow?.length !== 2) throw Error("请先画通行箭头");
+      this.region().arrow.reverse();
+      this.drawCanvas();
+    });
     action("removeRegion", () => {
       delete this.editRegions[this.$("regionRole").value];
       this.mode = null;
@@ -132,9 +170,20 @@ class RoadSurveyApp {
     });
     action("saveRegions", async () => {
       const [di, si] = this.editKey.split(":").map(Number);
-      this.config.directions[di].streams[si].regions = structuredClone(
-        this.editRegions,
-      );
+      const source = this.config.directions[di].streams[si];
+      for (const segment of this.editSegments) {
+        for (const [role, region] of Object.entries(segment.regions)) {
+          if (!["polygon", "line", "arrow"].some(key => region[key]?.length)) delete segment.regions[role];
+          else if ((region.polygon || []).length < 3) throw Error(`${segment.name} / ${role}：请画完至少三个顶点，或点击“不统计此区域”`);
+          else if (region.mode === "line" && (region.line?.length !== 2 || region.arrow?.length !== 2))
+            throw Error(`${segment.name} / ${role}：有方向过线计数须画好计数线和通行箭头`);
+        }
+      }
+      if (this.editSegments.some(segment => !segment.name.trim() || !Object.keys(segment.regions).length))
+        throw Error("请为每个分段填写名称并配置主路或辅路区域");
+      if (this.editSegments.length === 1 && !source.region_segments?.length)
+        source.regions = structuredClone(this.editSegments[0].regions);
+      else source.region_segments = structuredClone(this.editSegments);
       await this.save();
       this.$("regionDialog").close();
     });
@@ -202,6 +251,66 @@ class RoadSurveyApp {
       regions: {},
     };
   }
+  modelKey() {
+    const kind = this.config.model_type || "system";
+    const key = { system: "system_model", uploaded: "uploaded_model", existing: "existing_model", vision: "vision_config_id" }[kind];
+    return `${kind}:${this.config[key] || (kind === "system" ? "best.pt" : "")}`;
+  }
+  renderModelChoices() {
+    const select = this.$("surveyModel");
+    select.replaceChildren();
+    const groups = new Map();
+    for (const choice of this.modelChoices || []) {
+      if (!groups.has(choice.group)) {
+        const group = document.createElement("optgroup");
+        group.label = choice.group;
+        groups.set(choice.group, group);
+        select.appendChild(group);
+      }
+      const option = document.createElement("option");
+      option.value = choice.value;
+      option.textContent = choice.label;
+      option.disabled = !!choice.disabled;
+      groups.get(choice.group).appendChild(option);
+    }
+    const value = this.modelKey();
+    if (!Array.from(select.options).some(option => option.value === value)) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = "原模型已不可用，请重新选择";
+      option.disabled = true;
+      select.appendChild(option);
+    }
+    select.value = value;
+  }
+  async uploadModel() {
+    const input = this.$("surveyModelFile"), file = input.files[0];
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".pt")) throw Error("请上传 .pt 模型文件");
+    this.readForm();
+    const button = this.$("uploadSurveyModel");
+    button.disabled = true;
+    this.$("surveyModelMessage").textContent = "正在上传模型…";
+    try {
+      const form = new FormData();
+      form.append("model_file", file);
+      const response = await fetch(`/api/project/${this.projectId}/upload_model`, { method: "POST", body: form });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw Error(result.error || "模型上传失败");
+      if (result.size_bytes !== undefined && result.size_bytes !== file.size) throw Error("上传文件大小不一致，请重新上传完整模型");
+      this.modelChoices = (await this.api("/models")).models;
+      this.config.model_type = "uploaded";
+      this.config.uploaded_model = result.filename;
+      this.renderModelChoices();
+      this.$("surveyModelMessage").textContent = `已选择 ${result.filename}，请保存任务配置`;
+    } catch (error) {
+      this.$("surveyModelMessage").textContent = "模型上传失败，请重试";
+      throw error;
+    } finally {
+      button.disabled = false;
+      input.value = "";
+    }
+  }
   newTask(road, clearSelection = true) {
     if (clearSelection) this.rememberSelection(null);
     this.$("saveState").textContent = "未保存";
@@ -215,6 +324,8 @@ class RoadSurveyApp {
       system_model: "best.pt",
       inference_resolution: "640",
       inference_batch_size: 0,
+      tracking_mode: this.vehicleReidAvailable ? "botsort_reid" : "bytetrack",
+      tracking_lost_seconds: 3,
       class_mapping: Object.fromEntries(
         this.labels.map((n) => [n, this.categories.includes(n) ? n : ""]),
       ),
@@ -234,8 +345,27 @@ class RoadSurveyApp {
     this.config.road_name = this.$("roadName").value.trim();
     this.config.spot_code = this.$("spotCode").value.trim();
     this.config.survey_date = this.$("surveyDate").value;
-    this.config.system_model = this.$("surveyModel").value;
+    const modelOption = this.$("surveyModel").selectedOptions[0];
+    if (modelOption && !modelOption.disabled) {
+      const [kind, ...parts] = modelOption.value.split(":");
+      const value = parts.join(":");
+      for (const key of ["model_type", "uploaded_model", "existing_model", "vision_config_id", "model_name"]) delete this.config[key];
+      if (kind === "system") this.config.system_model = value;
+      else {
+        this.config.model_type = kind;
+        const key = { uploaded: "uploaded_model", existing: "existing_model", vision: "vision_config_id" }[kind];
+        this.config[key] = kind === "vision" ? Number(value) : value;
+      }
+    }
     this.config.inference_resolution = this.$("inferenceResolution").value;
+    const tracking = this.$("trackingMode").value;
+    if (tracking === "legacy") {
+      delete this.config.tracking_mode;
+      delete this.config.tracking_lost_seconds;
+    } else {
+      this.config.tracking_mode = tracking;
+      this.config.tracking_lost_seconds = Number(this.$("trackingLostSeconds").value);
+    }
     this.config.inference_batch_size = Number(
       this.$("inferenceBatchSize").value,
     );
@@ -257,15 +387,19 @@ class RoadSurveyApp {
     this.$("roadName").value = this.config.road_name;
     this.$("spotCode").value = this.config.spot_code;
     this.$("surveyDate").value = this.config.survey_date;
-    this.$("surveyModel").value = this.config.system_model || "best.pt";
+    this.renderModelChoices();
     this.$("inferenceResolution").value = String(
       this.config.inference_resolution || "640",
     );
     this.$("inferenceBatchSize").value = this.config.inference_batch_size || 0;
+    const tracking = this.config.tracking_mode || "legacy";
+    this.$("trackingMode").value = tracking;
+    this.$("trackingLostSeconds").value = tracking === "legacy" ? 1 : (this.config.tracking_lost_seconds || 3);
+    this.$("trackingLostSeconds").disabled = tracking === "legacy";
     this.$("directions").innerHTML = this.config.directions
       .map(
         (d, di) =>
-          `<section class="mb-4"><div class="survey-toolbar">${this.input(`directions.${di}.name`, d.name, "text", "方向名称")}<button class="btn btn-outline-secondary btn-sm" data-action="add-stream" data-di="${di}">添加机位序列</button><button class="btn btn-outline-danger btn-sm" data-action="remove-direction" data-di="${di}">移除方向</button></div>${d.streams.map((s, si) => `<div class="stream-panel"><div class="survey-toolbar">${this.input(`directions.${di}.streams.${si}.name`, s.name, "text", "机位序列名称")}${this.input(`directions.${di}.streams.${si}.start_time`, s.start_time, "time", "首段拍摄起始时间")}<button class="btn btn-outline-danger btn-sm" data-action="remove-stream" data-di="${di}" data-si="${si}">移除机位</button></div><div class="text-hint mt-2">视频目录按下列顺序处理；可选普通视频目录或一卡、二卡目录。间隔为下一目录开始前的停录秒数，连续录像填 0。</div>${s.cards.map((c, ci) => `<div class="cards-row">${this.input(`directions.${di}.streams.${si}.cards.${ci}.folder`, c.folder, "text", `第${ci + 1}个视频目录`)}${this.input(`directions.${di}.streams.${si}.cards.${ci}.gap_seconds`, c.gap_seconds, "number", "开始前间隔（秒）")}<div class="survey-toolbar align-self-end">${["up", "down", "remove-card"].map((a, i) => `<button class="btn btn-outline-secondary btn-sm" data-action="${a}" data-di="${di}" data-si="${si}" data-ci="${ci}">${["上移", "下移", "移除"][i]}</button>`).join("")}</div></div>`).join("")}<button class="btn btn-outline-primary btn-sm mt-2" data-action="add-card" data-di="${di}" data-si="${si}">添加下一视频目录</button><div class="text-hint mt-2">已配置区域：${this.escape(Object.keys(s.regions || {}).join("、") || "未配置，请扫描后画区域")}</div></div>`).join("")}</section>`,
+          `<section class="mb-4"><div class="survey-toolbar">${this.input(`directions.${di}.name`, d.name, "text", "方向名称")}<button class="btn btn-outline-secondary btn-sm" data-action="add-stream" data-di="${di}">添加机位序列</button><button class="btn btn-outline-danger btn-sm" data-action="remove-direction" data-di="${di}">移除方向</button></div>${d.streams.map((s, si) => `<div class="stream-panel"><div class="survey-toolbar">${this.input(`directions.${di}.streams.${si}.name`, s.name, "text", "机位序列名称")}${this.input(`directions.${di}.streams.${si}.start_time`, s.start_time, "time", "首段拍摄起始时间")}<button class="btn btn-outline-danger btn-sm" data-action="remove-stream" data-di="${di}" data-si="${si}">移除机位</button></div><div class="text-hint mt-2">视频目录按下列顺序处理；可选普通视频目录或一卡、二卡目录。间隔为下一目录开始前的停录秒数，连续录像填 0。</div>${s.cards.map((c, ci) => `<div class="cards-row">${this.input(`directions.${di}.streams.${si}.cards.${ci}.folder`, c.folder, "text", `第${ci + 1}个视频目录`)}${this.input(`directions.${di}.streams.${si}.cards.${ci}.gap_seconds`, c.gap_seconds, "number", "开始前间隔（秒）")}<div class="survey-toolbar align-self-end">${["up", "down", "remove-card"].map((a, i) => `<button class="btn btn-outline-secondary btn-sm" data-action="${a}" data-di="${di}" data-si="${si}" data-ci="${ci}">${["上移", "下移", "移除"][i]}</button>`).join("")}</div></div>`).join("")}<button class="btn btn-outline-primary btn-sm mt-2" data-action="add-card" data-di="${di}" data-si="${si}">添加下一视频目录</button><div class="text-hint mt-2">已配置区域：${this.escape(s.region_segments?.length ? `${s.region_segments.length}个画面分段` : Object.keys(s.regions || {}).join("、") || "未配置，请扫描后画区域")}</div></div>`).join("")}</section>`,
       )
       .join("");
     this.$("classMapping").innerHTML = this.labels
@@ -479,6 +613,7 @@ class RoadSurveyApp {
       "addDirection",
     ])
       this.$(id).disabled = !!busy;
+    this.$("startTask").disabled ||= !!t?.result?.stale;
     this.$("stopTask").disabled = !busy;
     this.$("liveTask").disabled = !t;
     this.$("reviewTask").disabled = !t || !this.manifest;
@@ -495,7 +630,9 @@ class RoadSurveyApp {
     this.$("progress").className =
       "survey-message alert " + (t?.error ? "alert-danger" : "alert-light");
     this.$("exports").innerHTML =
-      t?.status === "finished"
+      t?.result?.stale
+        ? '<div class="alert alert-warning">配置已修改，原结果保留但尚未重新统计。请核对所有分段区域后使用“重新运行”；本版不支持局部替换，不能沿用旧断点。</div>'
+        : t?.status === "finished"
         ? `<a class="btn btn-primary mb-2" href="${this.base}/${t.id}/download">下载全部表格与计数明细</a><p class="text-hint">每份Excel包含7个模板Sheet。汇总时段覆盖不足时，单元格批注记录覆盖秒数；完全未覆盖的时段留空，不作为零流量。</p>${(t.result?.exports || []).map((e, i) => `<div class="export-box"><a href="${this.base}/${t.id}/download?index=${i}">${this.escape(e.name)}</a><div class="text-hint">已观测计数 ${e.total} · 不完整时段 ${e.partial_slots}</div></div>`).join("")}<div class="text-hint">明确排除的车型计数事件：${t.result?.excluded || 0}（明细仍保留）。</div>`
         : "";
   }
@@ -567,20 +704,18 @@ class RoadSurveyApp {
     if (!this.manifest) throw Error("视频配置已变化，请重新扫描后配置区域");
     const [di, si] = key.split(":").map(Number);
     this.editKey = key;
-    this.editRegions = structuredClone(
-      this.config.directions[di].streams[si].regions || {},
-    );
     this.mode = null;
     const s = this.manifest.streams.find((s) => s.key === key);
     if (!s) throw Error("请重新扫描");
-    this.$("regionTitle").textContent =
-      `${s.direction} / ${s.name} · 主辅路配置`;
-    this.$("frameFile").innerHTML = s.files
-      .map(
-        (f, i) =>
-          `<option value="${i}">${this.escape(this.sourceLabel(s, f))} / ${this.escape(f.name)}</option>`,
-      )
-      .join("");
+    this.regionFiles = s.files;
+    const source = this.config.directions[di].streams[si];
+    this.editSegments = structuredClone(source.region_segments?.length ? source.region_segments : [{
+      id: this.newRegionSegmentId(), name: "全部视频", start_file: s.files[0].path,
+      end_file: s.files.at(-1).path, regions: source.regions || {},
+    }]);
+    this.$("regionTitle").textContent = `${s.direction} / ${s.name} · 分段主辅路配置`;
+    this.$("regionSegment").disabled = true;
+    this.$("splitRegionSegment").disabled = true;
     this.$("regionDialog").showModal();
     this.materialRegions = (await this.api("/material-regions")).regions;
     this.$("materialRegionSource").innerHTML =
@@ -590,6 +725,27 @@ class RoadSurveyApp {
             `<option value="${i}">${this.escape(r.filename)} · ${this.escape(r.label)} (#${r.material_id})</option>`,
         )
         .join("") || '<option value="">暂无已配置素材区域</option>';
+    await this.chooseRegionSegment(0);
+    this.$("regionSegment").disabled = false;
+    this.$("splitRegionSegment").disabled = false;
+  }
+  newRegionSegmentId() {
+    return globalThis.crypto?.randomUUID?.() || `segment-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+  async chooseRegionSegment(index) {
+    this.editSegmentIndex = index;
+    const segment = this.editSegments[index];
+    this.editRegions = segment.regions;
+    this.mode = null;
+    this.$("regionSegment").innerHTML = this.editSegments.map((s, i) => `<option value="${i}">${this.escape(s.name)}</option>`).join("");
+    this.$("regionSegment").value = String(index);
+    this.$("regionSegmentName").value = segment.name;
+    const first = this.regionFiles.findIndex(f => f.path === segment.start_file);
+    const last = this.regionFiles.findIndex(f => f.path === segment.end_file);
+    if (first < 0 || last < first) throw Error("分段范围已失效，请重新扫描核对视频");
+    this.$("frameFile").innerHTML = this.regionFiles.map((f, i) => i < first || i > last ? "" : `<option value="${i}">第${f.card}个目录 / ${this.escape(f.name)} · ${f.width}×${f.height}</option>`).join("");
+    const sizes = new Set(this.regionFiles.slice(first, last + 1).map(f => `${f.width}×${f.height}`));
+    this.$("regionSegmentHint").textContent = `本段覆盖第${first + 1}–${last + 1}个视频，共${last - first + 1}段。${sizes.size > 1 ? "本段包含不同分辨率，请核对取景；如道路位置改变，选择变化后的首段视频并切分。" : "请抽看首、中、尾视频，确认道路位置一致。"}`;
     this.updateCountMode();
     await this.loadFrame();
   }
@@ -599,12 +755,15 @@ class RoadSurveyApp {
     this.$("optionalLineTools").hidden = mode !== "line";
   }
   async loadFrame() {
+    const requestId = this.frameRequestId = (this.frameRequestId || 0) + 1;
+    this.frameImage = null;
     const image = new Image();
     image.src = `${this.base}/${this.task.id}/frame?stream=${encodeURIComponent(this.editKey)}&file=${this.$("frameFile").value}&second=0&t=${Date.now()}`;
     await new Promise((resolve, reject) => {
       image.onload = resolve;
       image.onerror = () => reject(Error("画面加载失败，请确认视频可读"));
     });
+    if (requestId !== this.frameRequestId) return;
     this.frameImage = image;
     this.$("regionCanvas").width = image.naturalWidth;
     this.$("regionCanvas").height = image.naturalHeight;
@@ -653,7 +812,7 @@ class RoadSurveyApp {
         const points = r[key] || [];
         if (points.length !== 2) continue;
         const [a, b] = points.map(point);
-        ctx.strokeStyle = key === "line" ? color : "#fff";
+        ctx.strokeStyle = key === "line" ? "#e040fb" : "#fff";
         ctx.beginPath();
         ctx.moveTo(...a);
         ctx.lineTo(...b);
@@ -675,5 +834,9 @@ class RoadSurveyApp {
         }
       }
     }
+    const r = this.editRegions[this.$("regionRole").value];
+    this.$("lineConfigStatus").textContent = r?.mode === "line"
+      ? `当前区域：${r.polygon?.length >= 3 ? "区域已画" : "区域未完成"} · ${r.line?.length === 2 ? "计数线已画" : "计数线未完成"} · ${r.arrow?.length === 2 ? "方向已画" : "方向未完成"}`
+      : "当前使用进入区域计数。选择有方向过线计数后，分别绘制计数线和通行箭头。";
   }
 }

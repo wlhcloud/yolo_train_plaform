@@ -116,6 +116,19 @@ class SchedulerTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "bad model"):
             predict_with_backoff(Model(), [1, 2], 640, {"batch_size": 2})
 
+    def test_tracking_confidence_is_forwarded_without_changing_legacy_default(self):
+        calls = []
+
+        class Model:
+            def predict(self, frames, **kwargs):
+                calls.append(kwargs)
+                return list(frames)
+
+        predict_with_backoff(Model(), [1], 640, {"batch_size": 1})
+        predict_with_backoff(Model(), [1], 640, {"batch_size": 1, "confidence": 0.1})
+        self.assertNotIn("conf", calls[0])
+        self.assertEqual(calls[1]["conf"], 0.1)
+
 
 if __name__ == "__main__":
     unittest.main()

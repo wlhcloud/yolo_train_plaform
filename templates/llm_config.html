@@ -263,6 +263,7 @@
         function saveConfig() {
             const configId = document.getElementById('configId').value;
             const visionModelRadio = document.getElementById('visionModel');
+            let model_type;
             if (visionModelRadio.checked) {
                 model_type = 'vision'
             } else {
@@ -277,13 +278,15 @@
                 formData.append('model', document.getElementById('modelName').value)
             } else {
                 const modelFileInput = document.getElementById('visionModelFile');
-                if (!modelFileInput.files.length) {
+                if (!modelFileInput.files.length && !configId) {
                     layer.msg('请上传模型文件');
                     return;
                 }
 
                 formData.append('name', document.getElementById('configName').value)
-                formData.append('model_file', modelFileInput.files[0])
+                if (modelFileInput.files.length) {
+                    formData.append('model_file', modelFileInput.files[0])
+                }
                 formData.append('model', document.getElementById('modelName').value)
             }
 

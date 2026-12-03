@@ -75,13 +75,11 @@ def camera_entry(payload, updates, result, pictures, cancel, preview_requested):
         with contextlib.redirect_stdout(io.StringIO()):
             app = create_app()
         with app.app_context():
-            from inference_manager import InferenceManager
+            from services.road_survey_models import load_survey_model
 
             check_cancel()
             config = payload["config"]
-            model = InferenceManager(payload["project_id"]).load_model(
-                "system", config.get("system_model", "best.pt"), prefer_engine=False
-            )
+            model = load_survey_model(payload["project_id"], config)
             check_cancel()
             missing = [
                 name

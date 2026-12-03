@@ -13,6 +13,7 @@ from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from services.road_survey_regions import all_roles, role_coverage
 from services.road_survey_service import (
     CATEGORIES,
     ROAD_TYPES,
@@ -51,22 +52,22 @@ def build_road_review_zip(result, snapshot):
             completed[key] = {
                 "direction": part["stream"]["direction"],
                 "buckets": buckets,
-                "coverage": [
-                    {
-                        "start": max(a, part["start"]),
-                        "end": min(b, part["end"]),
-                        "road_type": role,
-                    }
-                    for a, b in audit["coverage"]
-                    for role in part["source"]["regions"]
-                    if a < part["end"] and b > part["start"]
-                ],
+                "coverage": role_coverage(
+                    part["source"],
+                    part["stream"]["files"],
+                    [
+                        (max(a, part["start"]), min(b, part["end"]))
+                        for a, b in audit["coverage"]
+                        if a < part["end"] and b > part["start"]
+                    ],
+                ),
             }
             manifest["streams"].append(
                 {
                     **part["stream"],
-                    "road_types": list(part["source"]["regions"]),
+                    "road_types": list(all_roles(part["source"])),
                     "card_source": part["source"],
+                    "region_files": part["stream"]["files"],
                     "files": [
                         {
                             **item,
@@ -138,6 +139,7 @@ def build_review_zip(audit, snapshot):
             **stream,
             "direction_index": 0,
             "stream_index": 0,
+            "region_files": stream.get("files", []),
             "files": sample_files or [{"start": start, "end": end}],
         }
         buckets = {}
@@ -155,12 +157,15 @@ def build_review_zip(audit, snapshot):
             stream.get("key", "0:0"): {
                 "direction": stream["direction"],
                 "buckets": buckets,
-                "coverage": [
-                    {"road_type": role, "start": max(a, start), "end": min(b, end)}
-                    for a, b in audit.get("coverage", [])
-                    for role in snapshot["source"].get("regions", {})
-                    if a < end and b > start
-                ],
+                "coverage": role_coverage(
+                    snapshot["source"],
+                    stream.get("files", []),
+                    [
+                        (max(a, start), min(b, end))
+                        for a, b in audit.get("coverage", [])
+                        if a < end and b > start
+                    ],
+                ),
             }
         }
         with tempfile.TemporaryDirectory(prefix="review-template-") as directory:
@@ -234,7 +239,7 @@ def build_review_excel(audit, snapshot):
     config = audit.get("config") or snapshot["config"]
     stream = audit.get("stream") or snapshot["stream"]
     source = snapshot.get("source", {})
-    regions = source.get("regions", {})
+    regions = all_roles(source)
     start, end = float(audit["start"]), float(audit["end"])
     midnight = datetime.fromisoformat(config["survey_date"])
     absolute = lambda second: midnight + timedelta(seconds=second)
@@ -298,6 +303,7 @@ def build_review_excel(audit, snapshot):
         sheet.merge_cells(start_row=1, start_column=col, end_row=2, end_column=col)
     for a, b in [(11, 12), (17, 19), (20, 21)]:
         sheet.merge_cells(start_row=1, start_column=a, end_row=1, end_column=b)
+    per_role_coverage = role_coverage(source, stream.get("files", []), coverage)
     index = 0
     for number, slot in enumerate(
         range(int(start // 300) * 300, int((end - 1e-7) // 300) * 300 + 1, 300), 1
@@ -305,7 +311,17 @@ def build_review_excel(audit, snapshot):
         for role in ROAD_TYPES:
             index += 1
             seconds = (
-                covered_seconds(coverage, slot, slot + 300) if role in regions else 0
+                covered_seconds(
+                    [
+                        (c["start"], c["end"])
+                        for c in per_role_coverage
+                        if c["road_type"] == role
+                    ],
+                    slot,
+                    slot + 300,
+                )
+                if role in regions
+                else 0
             )
             append_values(
                 sheet,
@@ -448,8 +464,10 @@ def build_review_excel(audit, snapshot):
             "停录或无录像（秒）",
             round(end - start - covered_seconds(coverage, start, end), 3),
         ),
-        ("模型", config.get("system_model", "best.pt")),
+        ("模型", config.get("model_name") or config.get("uploaded_model") or config.get("existing_model") or config.get("system_model", "best.pt")),
         ("推理分辨率", str(config.get("inference_resolution", "640"))),
+        ("追踪方式", {"legacy": "ByteTrack（原版）", "bytetrack": "ByteTrack（连续追踪优化）", "botsort": "BoT-SORT（运动关联，未启用ReID）", "botsort_reid": "BoT-SORT＋车辆ReID（VeRi-776）"}.get(config.get("tracking_mode", "legacy"))),
+        ("丢失保留时间（秒）", 1 if config.get("tracking_mode", "legacy") == "legacy" else config.get("tracking_lost_seconds", 3)),
         (
             "5分钟Sheet口径",
             "按固定5分钟时段分桶；主路、辅路分别列行，只统计映射到模板车型的事件",

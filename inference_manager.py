@@ -465,11 +465,11 @@ class InferenceManager:
                 image_path = os.path.join(temp_dir, image_input.filename)
                 image_input.save(image_path)
                 log.info(f"图片推理 - 保存上传文件到: {image_path}")
-            
+
             # 验证图片文件是否存在
             if not os.path.exists(image_path):
                 raise FileNotFoundError(f"图片文件不存在: {image_path}")
-            
+
             # 验证文件大小
             file_size = os.path.getsize(image_path)
             if file_size == 0:
@@ -483,11 +483,12 @@ class InferenceManager:
                 region_label_map=self.region_label_map,
                 font_path=font_path,
             )
-            
+
             # 推理
             log.info(f"开始模型推理: {image_path}")
             result = model.predict(image_path)[0]
             log.info(f"推理完成，检测到 {len(result.boxes)} 个目标")
+            raw_detections = result.boxes.data.detach().cpu().tolist()
 
             # 读取原图
             image = cv2.imread(image_path)
@@ -536,7 +537,7 @@ class InferenceManager:
                     return [convert_numpy_types(item) for item in obj]
                 else:
                     return obj
-            
+
             # 返回（直接用 PlotEngine 的统计）
             return {
                 "type": "image",
@@ -544,7 +545,7 @@ class InferenceManager:
                 "class_counts": convert_numpy_types(plot_engine.class_counts),
                 "total_count": int(plot_engine.total_count),
                 "region_stats": convert_numpy_types(plot_engine.region_stats),
-                "detections": convert_numpy_types(plot_engine.detections),
+                "detections": raw_detections,
             }
 
         except Exception as e:
@@ -730,9 +731,9 @@ class InferenceManager:
         start_time = time.time()
         log.info(f"开始推理视频----")
         temp_dir = tempfile.mkdtemp()
-        
+
         frame_count = 0  # 记录处理的帧数
-        
+
         try:
             # 判断传入的是文件对象还是路径字符串
             if isinstance(video_input, str):
@@ -849,14 +850,14 @@ class InferenceManager:
             # 批量推理参数 - 根据可用显存自适应
             batch_size = self._auto_batch_size(model)
             frame_buffer = []
-            
+
             # 使用多线程并行处理绘制和预处理
             from concurrent.futures import ThreadPoolExecutor
             import queue
             import threading
             draw_executor = ThreadPoolExecutor(max_workers=8)
             preprocess_executor = ThreadPoolExecutor(max_workers=8)
-            
+
             # 简单流水线：主线程读帧，工作线程处理批次
             batch_queue = queue.Queue(maxsize=2)
             done_event = threading.Event()
@@ -978,12 +979,12 @@ class InferenceManager:
             log.info(f"视频推理完成，正在保存到{final_path}")
             shutil.copy2(output_path, final_path)
             log.info(f"视频保存完成，输出路径：{final_path}")
-            
+
             # 计算总用时
             end_time = time.time()
             total_time = end_time - start_time
             avg_time_per_frame = total_time / frame_count if frame_count > 0 else 0
-            
+
             log.info(f"视频推理统计:")
             log.info(f"  - 总帧数: {frame_count}")
             log.info(f"  - 总用时: {total_time:.2f} 秒 ({total_time/60:.2f} 分钟)")
@@ -1017,11 +1018,11 @@ class InferenceManager:
     def inference_video_nvdec(self, model, video_input, enable_draw=True):
         """
         使用 NVDEC GPU 硬件解码进行视频推理（极速版）
-        
+
         Args:
             model: YOLO 模型
             video_input: 视频文件路径或文件对象
-            
+
         Returns:
             dict: 推理结果
         """
@@ -1032,10 +1033,10 @@ class InferenceManager:
         start_time = time.time()
         log.info(f"开始推理视频（NVDEC GPU 解码）----")
         temp_dir = tempfile.mkdtemp()
-        
+
         frame_count = 0
         decode_time = 0
-        
+
         try:
             # 判断传入的是文件对象还是路径字符串
             if isinstance(video_input, str):
@@ -1055,7 +1056,7 @@ class InferenceManager:
             height = int(cap_info.get(cv2.CAP_PROP_FRAME_HEIGHT))
             total_frames = int(cap_info.get(cv2.CAP_PROP_FRAME_COUNT))
             cap_info.release()
-            
+
             log.info(f"视频信息: {width}x{height}, {fps}fps, 共 {total_frames} 帧")
 
             plot_engine = PlotEngine(
@@ -1070,7 +1071,7 @@ class InferenceManager:
             # 构建 ffmpeg NVDEC 解码命令
             # MTS 文件通常是 MPEG-TS 容器，需要根据视频编码选择解码器
             # 先尝试 h264_cuvid（最常见），失败则尝试 mpeg2_cuvid
-            
+
             # 方案1：使用 h264_cuvid 解码器（适用于 H.264 编码的 MTS）
             ffmpeg_decode_cmd = [
                 'ffmpeg', '-y',
@@ -1080,7 +1081,7 @@ class InferenceManager:
                 '-pix_fmt', 'bgr24',          # OpenCV 使用的 BGR 格式
                 '-'
             ]
-            
+
             log.info("启动 ffmpeg NVDEC GPU 解码器（h264_cuvid）...")
             log.info(f"ffmpeg 命令: {' '.join(ffmpeg_decode_cmd)}")
             decode_process = subprocess.Popen(
@@ -1088,7 +1089,7 @@ class InferenceManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL  # 忽略 stderr，避免缓冲区满导致 ffmpeg 阻塞
             )
-            
+
             # 检查 ffmpeg 进程是否正常启动
             import time
             time.sleep(2)  # 等待进程启动
@@ -1096,7 +1097,7 @@ class InferenceManager:
                 stderr = decode_process.stderr.read().decode('utf-8', errors='ignore')
                 log.warning(f"ffmpeg h264_cuvid 解码器启动失败")
                 log.warning(f"错误信息: {stderr[:300]}")
-                
+
                 # 方案2：尝试 mpeg2_cuvid 解码器（适用于 MPEG-2 编码的 MTS）
                 log.info("尝试使用 mpeg2_cuvid 解码器...")
                 ffmpeg_decode_cmd_mpeg2 = [
@@ -1113,7 +1114,7 @@ class InferenceManager:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE
                 )
-                
+
                 time.sleep(2)
                 if decode_process.poll() is not None:
                     stderr = decode_process.stderr.read().decode('utf-8', errors='ignore')
@@ -1121,13 +1122,13 @@ class InferenceManager:
                     log.warning(f"错误信息: {stderr[:300]}")
                     log.warning("将回退到 OpenCV 解码 + GPU 推理方法")
                     raise RuntimeError(f"ffmpeg NVDEC 不支持此视频编码，请使用 OpenCV 方法")
-            
+
             log.info("ffmpeg NVDEC 解码器启动成功，开始读取帧...")
 
             # 创建视频编码器
             output_filename = f"result_{os.path.splitext(video_filename)[0]}.mp4"
             output_path = os.path.join(temp_dir, output_filename)
-            
+
             encode_process = start_ffmpeg_video_save(
                 width=width, height=height, fps=fps, output_path=output_path
             )
@@ -1135,20 +1136,20 @@ class InferenceManager:
             # 流水线并行参数 - 根据可用显存自适应
             batch_size = self._auto_batch_size(model)
             bytes_per_frame = width * height * 3
-            
+
             # 多线程池
             from concurrent.futures import ThreadPoolExecutor
             import queue
             import threading
-            
+
             # 流水线队列
             decode_queue = queue.Queue(maxsize=3)  # 解码后的批次
-            
+
             # 线程池
             pipeline_executor = ThreadPoolExecutor(max_workers=3)
             draw_executor = ThreadPoolExecutor(max_workers=8)
             preprocess_executor = ThreadPoolExecutor(max_workers=8)
-            
+
             def decode_worker():
                 """解码线程：阻塞读取帧，稳定可靠"""
                 log.info("解码线程已启动")
@@ -1185,7 +1186,7 @@ class InferenceManager:
                 # 发送终止信号
                 decode_queue.put(None)
                 log.info(f"解码线程结束，共解码 {frame_count} 帧")
-            
+
             def infer_worker():
                 """推理线程：批量推理 + 跟踪 + 绘制 + 写入"""
                 while True:
@@ -1202,27 +1203,27 @@ class InferenceManager:
                         return
                     batch_idx, frame_buffer = item
                     self._process_video_batch(model, plot_engine, frame_buffer, batch_idx, encode_process, draw_executor, preprocess_executor, enable_draw)
-            
+
             # 启动流水线
             try:
                 decode_future = pipeline_executor.submit(decode_worker)
                 infer_future = pipeline_executor.submit(infer_worker)
-                
+
                 # 等待所有线程完成
                 decode_future.result()
                 infer_future.result()
-                
+
             finally:
                 pipeline_executor.shutdown(wait=True)
                 draw_executor.shutdown(wait=True)
                 preprocess_executor.shutdown(wait=True)
-                
+
                 # 关闭 stdout 并终止解码进程
                 try:
                     decode_process.stdout.close()
                 except Exception:
                     pass
-                
+
                 # 等待进程退出（最多10秒）
                 try:
                     decode_process.wait(timeout=10)
@@ -1230,9 +1231,9 @@ class InferenceManager:
                     log.warning("ffmpeg 解码器超时，强制终止")
                     decode_process.kill()
                     decode_process.wait()
-                
+
                 log.info(f"ffmpeg NVDEC 解码结束, 解码退出码: {decode_process.returncode}")
-                
+
                 # 关闭编码进程
                 try:
                     if encode_process.stdin and not encode_process.stdin.closed:
@@ -1249,7 +1250,7 @@ class InferenceManager:
                         encode_process.kill()
                     except Exception:
                         pass
-                
+
                 log.info(f"ffmpeg 编码结束, 编码退出码: {encode_process.returncode}")
 
             # 保存结果
@@ -1264,12 +1265,12 @@ class InferenceManager:
             log.info(f"视频推理完成，正在保存到 {final_path}")
             shutil.copy2(output_path, final_path)
             log.info(f"视频保存完成，输出路径：{final_path}")
-            
+
             # 计算统计
             end_time = time.time()
             total_time = end_time - start_time
             inference_fps = frame_count / total_time if total_time > 0 else 0
-            
+
             log.info(f"NVDEC GPU 解码视频推理统计:")
             log.info(f"  - 总帧数: {frame_count}")
             log.info(f"  - 总用时: {total_time:.2f} 秒 ({total_time/60:.2f} 分钟)")
@@ -1294,7 +1295,7 @@ class InferenceManager:
                     "decode_method": "NVDEC GPU",
                 },
             }
-            
+
         except Exception as e:
             log.error(f"NVDEC 视频推理失败: {str(e)}", exc_info=True)
             raise

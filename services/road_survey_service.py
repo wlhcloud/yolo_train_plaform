@@ -19,7 +19,7 @@ import numpy as np
 
 VIDEO_EXTENSIONS = {".mts", ".m2ts", ".mp4", ".mov", ".avi", ".mkv", ".ts"}
 ROAD_TYPES = ("主路", "辅路")
-EXPORT_VERSION = 7
+EXPORT_VERSION = 8
 CATEGORIES = (
     "小客车",
     "出租车",
@@ -82,6 +82,11 @@ def finite_number(value, minimum=0, maximum=float("inf")):
 def validate_config(config, require_regions=False):
     if not isinstance(config, dict):
         raise ValueError("调查配置必须是对象")
+    from services.road_survey_regions import clean_empty_regions
+
+    config = clean_empty_regions(config)
+    from services.road_survey_tracking import tracking_settings
+    tracking_settings(config)
     if not str(config.get("road_name", "")).strip():
         raise ValueError("请填写道路名称")
     if str(config.get("inference_resolution", "640")) not in {
@@ -120,6 +125,39 @@ def validate_config(config, require_regions=False):
                 if not str(card.get("folder", "")).strip():
                     raise ValueError("请填写卡目录")
                 finite_number(card.get("gap_seconds", 0), 0, 86400)
+            if stream.get("region_segments"):
+                ids = [seg.get("id") for seg in stream["region_segments"]]
+                if not all(isinstance(key, str) and key for key in ids) or len(
+                    set(ids)
+                ) != len(ids):
+                    raise ValueError("区域分段编号不能为空或重复")
+                for seg in stream["region_segments"]:
+                    if not str(seg.get("name", "")).strip():
+                        raise ValueError("请填写区域分段名称")
+                    if not seg.get("start_file") or not seg.get("end_file"):
+                        raise ValueError("请选择区域分段的起止视频")
+                    nested = {
+                        **config,
+                        "directions": [
+                            {
+                                **direction,
+                                "streams": [
+                                    {
+                                        **stream,
+                                        "region_segments": [],
+                                        "regions": seg.get("regions", {}),
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                    try:
+                        validate_config(nested, require_regions)
+                    except ValueError as error:
+                        raise ValueError(
+                            f"{direction['name']} / {stream.get('name', '')} / {seg['name']}：{error}"
+                        ) from error
+                continue
             regions = stream.get("regions", {})
             if require_regions and not regions:
                 raise ValueError(
@@ -234,6 +272,7 @@ def inference_settings(config, metadata):
     requested = config.get("inference_batch_size", 0) or integer_setting(
         "ROAD_SURVEY_BATCH_SIZE", 0, 0, 64
     )
+    requested = integer_setting("ROAD_SURVEY_BATCH_OVERRIDE", 0, 0, 64) or requested
     batch = requested or automatic_batch(size, fallback)
     cap = integer_setting("ROAD_SURVEY_BATCH_CAP", 0, 0, 64)
     return size, min(batch, cap) if cap else batch
@@ -356,6 +395,13 @@ def verify_manifest(config, manifest):
 
 def validate_camera_coverage(config, manifest):
     """Two simultaneous cameras must not both contribute the same road section."""
+    from services.road_survey_regions import segment_ranges
+
+    for camera in manifest["streams"]:
+        source = config["directions"][camera["direction_index"]]["streams"][
+            camera["stream_index"]
+        ]
+        segment_ranges(source, camera["files"], True)
     for index, stream in enumerate(manifest["streams"]):
         source = config["directions"][stream["direction_index"]]["streams"][
             stream["stream_index"]
@@ -366,14 +412,17 @@ def validate_camera_coverage(config, manifest):
             other_source = config["directions"][other["direction_index"]]["streams"][
                 other["stream_index"]
             ]
-            common = set(source.get("regions", {})) & set(
-                other_source.get("regions", {})
-            )
-            if common and any(
-                min(a["end"], b["end"]) - max(a["start"], b["start"]) > 0.1
-                for a in stream["files"]
-                for b in other["files"]
-            ):
+            from services.road_survey_regions import regions_for_file
+
+            common = set()
+            for ai, a in enumerate(stream["files"]):
+                for bi, b in enumerate(other["files"]):
+                    if min(a["end"], b["end"]) - max(a["start"], b["start"]) > 0.1:
+                        common.update(
+                            set(regions_for_file(source, stream["files"], ai))
+                            & set(regions_for_file(other_source, other["files"], bi))
+                        )
+            if common:
                 raise ValueError(
                     f"{stream['direction']} 的多个机位在相同时段重复覆盖 {'、'.join(sorted(common))}，请调整区域或起始时间，避免重复计数"
                 )
@@ -403,6 +452,7 @@ class RegionCounter:
         self.regions = regions
         self.mapping = class_mapping
         self.previous = {}
+        self.line_previous = {}
         self.counted = set()
         self.excluded = 0
         self.label_counts = {role: {} for role in ROAD_TYPES}
@@ -413,17 +463,28 @@ class RegionCounter:
             x1, y1, x2, y2, tid, confidence, category, *_ = track
             tid, category = int(tid), int(category)
             point = np.array([(x1 + x2) / (2 * width), y2 / height])
-            previous = self.previous.get(tid)
             self.previous[tid] = (point, timestamp)
             for role, region in self.regions.items():
                 if (role, tid) in self.counted:
                     continue
                 location, event_time = point, timestamp
                 if region.get("mode", "region") == "line":
-                    if previous is None:
+                    a, b = map(np.asarray, region["line"])
+                    side = cross(b - a, point - a)
+                    # Retain the last position clearly off the line. A vehicle may
+                    # spend several frames on the line before reaching the other side.
+                    if abs(side) <= 0.001 * np.linalg.norm(b - a):
                         continue
-                    old_point, old_time = previous
+                    key = (role, tid)
+                    anchor = self.line_previous.get(key)
+                    self.line_previous[key] = (point, timestamp)
+                    if anchor is None:
+                        continue
+                    old_point, old_time = anchor
                     if timestamp - old_time > 2:
+                        continue
+                    old_side = cross(b - a, old_point - a)
+                    if side * old_side >= 0:
                         continue
                     crossing = crossing_point(old_point, point, region["line"])
                     if crossing is None:
@@ -432,7 +493,7 @@ class RegionCounter:
                     arrow = np.asarray(region["arrow"][1]) - np.asarray(
                         region["arrow"][0]
                     )
-                    if np.dot(point - old_point, arrow) <= 0:
+                    if side * cross(b - a, arrow) <= 0:
                         continue
                     event_time = old_time + fraction * (timestamp - old_time)
                 if (
@@ -470,6 +531,11 @@ class RegionCounter:
                 for key, value in self.previous.items()
                 if timestamp - value[1] <= 2
             }
+        if len(self.line_previous) > 2000:
+            self.line_previous = {
+                key: value for key, value in self.line_previous.items()
+                if timestamp - value[1] <= 2
+            }
         return events
 
 
@@ -485,16 +551,16 @@ def run_stream(
     checkpoint_path=None,
     resume=False,
 ):
-    from boxmot import ByteTrack
-    from services.road_survey_checkpoint import compact_retired_tracks
+    from services.road_survey_tracking import create_tracker, tracking_settings
+    from services.road_survey_checkpoint import compact_retired_tracks, track_id_highwater, checkpoint_tracker, restore_tracker_runtime
 
-    counter = RegionCounter(source["regions"], config["class_mapping"])
-    tracker = ByteTrack(
-        track_thresh=0.5,
-        track_buffer=30,
-        match_thresh=0.8,
-        frame_rate=max(1, round(stream["files"][0]["fps"])),
+    from services.road_survey_regions import regions_for_file, segment_for_file
+
+    counter = RegionCounter(
+        regions_for_file(source, stream["files"], 0), config["class_mapping"]
     )
+    tracker = create_tracker(config, stream["files"][0]["fps"])
+    tracking = tracking_settings(config)
     buckets, coverage = {}, []
     checkpoint, restored = None, None
     if checkpoint_path is not None:
@@ -504,7 +570,7 @@ def run_stream(
             signature,
         )
 
-        reserve_track_ids()
+        reserve_track_ids(kind=tracking["kind"])
         checkpoint = StreamCheckpoint(
             checkpoint_path, signature(config, stream, source, model)
         )
@@ -513,10 +579,10 @@ def run_stream(
             checkpoint.path.unlink(missing_ok=True)
     start_file, start_frame = 0, 0
     if restored:
-        tracker, counter = restored["tracker"], restored["counter"]
+        tracker, counter = restore_tracker_runtime(restored["tracker"], tracker), restored["counter"]
         buckets, coverage = restored["buckets"], restored["coverage"]
         start_file, start_frame = restored["file_index"], restored["next_frame"]
-        reserve_track_ids(restored["track_id_highwater"])
+        reserve_track_ids(restored["track_id_highwater"], kind=tracking["kind"])
     compact_retired_tracks(tracker)
     Path(audit_path).parent.mkdir(parents=True, exist_ok=True)
     if restored and (
@@ -532,17 +598,15 @@ def run_stream(
 
         def save_position(file_index, next_frame, force=False):
             if checkpoint and (force or time.monotonic() - last_saved[0] >= 5):
-                from boxmot.trackers.bytetrack.basetrack import BaseTrack
-
                 checkpoint.save(
                     {
-                        "tracker": tracker,
+                        "tracker": checkpoint_tracker(tracker),
                         "counter": counter,
                         "buckets": buckets,
                         "coverage": coverage,
                         "file_index": file_index,
                         "next_frame": next_frame,
-                        "track_id_highwater": BaseTrack._count,
+                        "track_id_highwater": track_id_highwater(tracking["kind"]),
                     },
                     audit,
                 )
@@ -561,20 +625,26 @@ def run_stream(
             if fi < start_file:
                 continue
             safe_cancel(fi, start_frame if fi == start_file else 0)
+            active_segment = segment_for_file(source, stream["files"], fi)
+            active_regions = active_segment["regions"]
+            region_changed = counter.regions != active_regions or (
+                fi > 0
+                and segment_for_file(source, stream["files"], fi - 1).get("id")
+                != active_segment.get("id")
+            )
+            counter.regions = active_regions
             image_size, batch_size = inference_settings(config, item)
-            batch_state = {"batch_size": batch_size}
+            batch_state = {"batch_size": batch_size, "confidence": tracking["confidence"]}
             # A deliberate time gap breaks continuity. Also reset positions before seeking a new recording.
             if (
                 fi
                 and not (fi == start_file and start_frame)
-                and item["start"] - stream["files"][fi - 1]["end"] > 0.1
-            ):
-                tracker = ByteTrack(
-                    track_thresh=0.5,
-                    track_buffer=30,
-                    match_thresh=0.8,
-                    frame_rate=max(1, round(item["fps"])),
+                and (
+                    region_changed
+                    or item["start"] - stream["files"][fi - 1]["end"] > 0.1
                 )
+            ):
+                tracker = create_tracker(config, item["fps"])
                 counter.previous.clear()
                 counter.counted.clear()
             cap = cv2.VideoCapture(item["path"])
@@ -605,6 +675,7 @@ def run_stream(
                             json.dumps(
                                 {
                                     **event,
+                                    "region_segment": active_segment.get("id"),
                                     "file": item["path"],
                                     "direction": stream["direction"],
                                 },
@@ -640,11 +711,11 @@ def run_stream(
                     preview(
                         result.orig_img,
                         tracks,
-                        source["regions"],
+                        active_regions,
                         model.names,
                         road_counts,
                         second,
-                        stream["direction"],
+                        f"{stream['direction']} · {active_segment['name']}",
                     )
                 progress(
                     {
@@ -653,6 +724,7 @@ def run_stream(
                         "file_index": fi,
                         "current_file": item["path"],
                         "frame": count,
+                        "region_segment": active_segment["name"],
                         "batch_size": batch_size,
                         "inference_resolution": f"{image_size[1]}×{image_size[0]}"
                         if isinstance(image_size, tuple)
@@ -710,7 +782,7 @@ def run_stream(
             finally:
                 cap.release()
             audit.flush()
-            for role in source["regions"]:
+            for role in active_regions:
                 coverage.append(
                     {"road_type": role, "start": item["start"], "end": item["end"]}
                 )
@@ -788,6 +860,8 @@ def location_with_cards(road_name, files, start, end, source=None):
 
 
 def report_source_files(config, manifest, direction, role):
+    from services.road_survey_regions import regions_for_file
+
     files = []
     for stream in manifest["streams"]:
         if stream.get("direction") != direction:
@@ -799,12 +873,27 @@ def report_source_files(config, manifest, direction, role):
                 stream["stream_index"]
             ]
             if roles is None:
-                roles = source.get("regions", {})
+                from services.road_survey_regions import all_roles
+
+                roles = all_roles(source)
         if roles is not None and role not in roles:
             continue
         files.extend(
             {**item, "card_label": recording_card_label(item, source)}
-            for item in stream["files"]
+            for index, item in enumerate(stream["files"])
+            if not (source and source.get("region_segments"))
+            or role
+            in regions_for_file(
+                source,
+                stream.get("region_files", stream["files"]),
+                next(
+                    i
+                    for i, original in enumerate(
+                        stream.get("region_files", stream["files"])
+                    )
+                    if original["path"] == item["path"]
+                ),
+            )
         )
     return files
 

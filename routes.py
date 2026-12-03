@@ -1206,7 +1206,7 @@ def run_inference(project_id):
             materials,
             modeel_obj,
         )
-        
+
         return (
             jsonify(
                 {
@@ -1933,7 +1933,9 @@ def api_get_llm_configs():
 def api_create_llm_config():
     """创建LLM配置"""
     try:
-        data = request.form
+        data = request.get_json(silent=True) if request.is_json else request.form
+        if not data:
+            return jsonify({"success": False, "message": "请提供配置数据"}), 400
         model_type = data.get("model_type")
 
         if model_type == "general":
@@ -2011,17 +2013,32 @@ def api_update_llm_config(config_id):
     """更新LLM配置"""
     try:
         config = LLMConfig.query.get_or_404(config_id)
-        data = request.get_json()
-
-        # 更新字段
-        if "name" in data:
-            config.name = data["name"]
-        if "base_url" in data:
-            config.base_url = data["base_url"]
-        if "api_key" in data:
-            config.api_key = data["api_key"]
-        if "model" in data:
-            config.model = data["model"]
+        data = request.get_json(silent=True) if request.is_json else request.form
+        if not data:
+            return jsonify({"success": False, "message": "请提供配置数据"}), 400
+        model_type = data.get("model_type", config.model_type or "general")
+        if model_type not in ("general", "vision"):
+            return jsonify({"success": False, "message": "不支持的模型类型"}), 400
+        name = data.get("name", config.name)
+        model = data.get("model", config.model)
+        if not name or not model:
+            return jsonify({"success": False, "message": "配置名称和模型名称不能为空"}), 400
+        if model_type == "general":
+            base_url = data.get("base_url", config.base_url)
+            if not base_url:
+                return jsonify({"success": False, "message": "base_url 是必填字段"}), 400
+            config.base_url = base_url
+            if "api_key" in data:
+                config.api_key = data["api_key"]
+        else:
+            model_file = request.files.get("model_file")
+            if model_file and model_file.filename:
+                config.model_path = save_yolobase_model(model_file)
+            elif not config.model_path:
+                return jsonify({"success": False, "message": "请上传模型文件"}), 400
+        config.name = name
+        config.model = model
+        config.model_type = model_type
 
         config.updated_at = datetime.utcnow()
         db.session.commit()
@@ -2162,10 +2179,11 @@ def upload_model(project_id):
 
         # 保存文件
         file_path = os.path.join(upload_dir, filename)
-        file.save(file_path)
+        from services.model_uploads import save_model_upload
+        upload_info = save_model_upload(file, file_path)
 
         return jsonify(
-            {"success": True, "filename": filename, "message": "模型上传成功"}
+            {"success": True, "filename": filename, "message": "模型上传成功", **upload_info}
         )
 
     except Exception as e:
@@ -2235,6 +2253,9 @@ def llm_detect():
             )
 
         active_config = LLMConfig.query.filter_by(is_active=True).first()
+
+        if active_config is None:
+            return jsonify({"success": False, "message": "请先配置并激活一个模型"}), 400
 
         if active_config.model_type == "general":
             # 使用LLM服务进行检测

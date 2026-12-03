@@ -100,7 +100,18 @@ class FrameCheckpointTest(unittest.TestCase):
         self.assertLess(compact_count, 3)
 
     def test_stop_resume_preserves_tracks_counts_and_exact_next_frame(self):
+        self.check_stop_resume("legacy")
+
+    def test_optimized_bytetrack_stop_resume_preserves_counts(self):
+        self.check_stop_resume("bytetrack")
+
+    def test_botsort_stop_resume_preserves_counts_and_ids(self):
+        self.check_stop_resume("botsort")
+
+    def check_stop_resume(self, tracking_mode):
         config = {"class_mapping": {"car": "小客车"}}
+        if tracking_mode != "legacy":
+            config.update(tracking_mode=tracking_mode, tracking_lost_seconds=3)
         source = {"regions": {"主路": {"polygon": [[0, 0], [1, 0], [1, 1], [0, 1]]}}}
         stream = {
             "key": "0:0",
@@ -153,7 +164,8 @@ class FrameCheckpointTest(unittest.TestCase):
             # An interrupted process may have written events beyond the committed snapshot.
             with (folder / "events.jsonl").open("a") as audit:
                 audit.write("uncommitted tail\n")
-            from boxmot.trackers.bytetrack.basetrack import BaseTrack
+            from services.road_survey_checkpoint import track_base
+            BaseTrack = track_base("botsort" if tracking_mode == "botsort" else "bytetrack")
 
             # Simulate a process restart, where the library's global ID starts at zero.
             BaseTrack._count = 0

@@ -1,5 +1,6 @@
 """Atomic, local-only inference snapshots paired with an audit byte offset."""
 
+import copy
 import hashlib
 import json
 import os
@@ -8,6 +9,22 @@ import threading
 from pathlib import Path
 
 _id_lock = threading.Lock()
+
+
+def checkpoint_tracker(tracker):
+    if getattr(tracker, "_road_reid_enabled", False):
+        snapshot = copy.copy(tracker)
+        snapshot.model = None
+        return snapshot
+    return tracker
+
+
+def restore_tracker_runtime(snapshot, fresh):
+    if getattr(snapshot, "_road_reid_enabled", False):
+        if not getattr(fresh, "_road_reid_enabled", False):
+            raise ValueError("断点中的车辆ReID设置与当前不一致，请重新运行")
+        snapshot.model = fresh.model
+    return snapshot
 
 
 def compact_retired_tracks(tracker):
@@ -25,8 +42,20 @@ def compact_retired_tracks(tracker):
         ]
 
 
-def reserve_track_ids(minimum=0):
-    from boxmot.trackers.bytetrack.basetrack import BaseTrack
+def track_base(kind="bytetrack"):
+    if kind == "botsort":
+        from boxmot.trackers.botsort.basetrack import BaseTrack
+    else:
+        from boxmot.trackers.bytetrack.basetrack import BaseTrack
+    return BaseTrack
+
+
+def track_id_highwater(kind="bytetrack"):
+    return track_base(kind)._count
+
+
+def reserve_track_ids(minimum=0, kind="bytetrack"):
+    BaseTrack = track_base(kind)
 
     with _id_lock:
         if not getattr(BaseTrack, "_road_ids_locked", False):
@@ -37,6 +66,8 @@ def reserve_track_ids(minimum=0):
                     return BaseTrack._count
 
             BaseTrack.next_id = staticmethod(next_id)
+            # BoT-SORT constructors otherwise reset IDs belonging to other cameras.
+            BaseTrack.clear_count = staticmethod(lambda: None)
             BaseTrack._road_ids_locked = True
         BaseTrack._count = max(BaseTrack._count, minimum)
 
@@ -47,7 +78,17 @@ def signature(config, stream, source, model):
     if weight and Path(weight).is_file():
         stat = Path(weight).stat()
         identity = [str(Path(weight).resolve()), stat.st_size, stat.st_mtime_ns]
+    from services.road_survey_tracking import tracking_settings
+
+    settings = tracking_settings(config)
     value = [1, config, stream, source, model.names, identity]
+    if settings["mode"] != "legacy":
+        value = [2, settings, *value]
+    regions = [source.get("regions", {})] + [
+        segment.get("regions", {}) for segment in source.get("region_segments", [])
+    ]
+    if any(r.get("mode") == "line" for group in regions for r in group.values()):
+        value = ["directed-line-v2", *value]
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()

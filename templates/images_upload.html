@@ -120,11 +120,11 @@
                     </div>
 
                     <!-- 拖拽上传区域 -->
-                    <div id="dropZone" class="drop-zone">
+                    <div id="dropZone" class="drop-zone" tabindex="0" aria-label="图片上传区，支持Ctrl+V粘贴">
                         <i class="fas fa-cloud-upload-alt fa-3x mb-3 text-primary"></i>
-                        <h5>拖拽图片到此处上传</h5>
+                        <h5>拖拽图片，或按 Ctrl+V 粘贴截图</h5>
                         <p class="text-muted">或点击下方按钮选择文件</p>
-                        <div class="file-info" id="fileInfo"></div>
+                        <div class="file-info" id="fileInfo"></div><p id="pasteUploadStatus" class="text-muted mt-2" aria-live="polite">复制截图或图片后，在此页按 Ctrl+V 粘贴，确认后点击上传。</p><div id="pasteImagePreview" class="d-flex flex-wrap gap-2 justify-content-center"></div>
                     </div>
 
                     <form id="uploadForm" action="{{ url_for('main.upload_images', project_id=project.id) }}"

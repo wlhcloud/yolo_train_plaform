@@ -90,13 +90,24 @@ def bad_config(error):
 def page(project_id):
     project = Project.query.get_or_404(project_id)
     labels = Label.query.filter_by(project_id=project_id).order_by(Label.id).all()
+    from services.road_survey_models import model_choices
+    from services.road_survey_reid import reid_available
     return render_template(
         "road_surveys.html",
         project=project,
         categories=service.CATEGORIES,
         labels=[l.name for l in labels],
         exclude=service.EXCLUDE,
+        model_choices=model_choices(project_id, current_app.root_path),
+        reid_available=reid_available(),
     )
+
+
+@road_survey.get("/api/project/<int:project_id>/road-surveys/models")
+def survey_models(project_id):
+    Project.query.get_or_404(project_id)
+    from services.road_survey_models import model_choices
+    return jsonify(models=model_choices(project_id, current_app.root_path))
 
 
 @road_survey.get("/api/project/<int:project_id>/road-surveys")
@@ -187,6 +198,8 @@ def material_regions(project_id):
 def create_task(project_id):
     Project.query.get_or_404(project_id)
     config = service.validate_config(request.get_json())
+    from services.road_survey_models import validate_selection
+    validate_selection(project_id, config, current_app.root_path)
     task = RoadSurveyTask(
         project_id=project_id,
         name=config["road_name"],
@@ -208,13 +221,31 @@ def detail(project_id, task_id):
         if task.status in BUSY:
             return jsonify(message="任务运行中，请先停止后修改"), 409
         config = service.validate_config(request.get_json())
+        from services.road_survey_models import validate_selection
+        validate_selection(project_id, config, current_app.root_path)
         if task.config != config:
-            if service.config_signature(task.config) != service.config_signature(
-                config
-            ):
+            timeline_changed = service.config_signature(
+                task.config
+            ) != service.config_signature(config)
+            from services.road_survey_regions import segment_ranges
+
+            if task.manifest and not timeline_changed:
+                for camera in task.manifest["streams"]:
+                    source = config["directions"][camera["direction_index"]]["streams"][
+                        camera["stream_index"]
+                    ]
+                    segment_ranges(source, camera["files"])
+            if task.progress or task.result:
+                from services.road_survey_history import archive_task
+
+                previous = dict(task.result or {})
+                if not previous.get("stale"):
+                    previous["archive_path"] = archive_task(
+                        current_app.instance_path, task
+                    )
+                task.result = {**previous, "stale": True}
+            if timeline_changed:
                 task.manifest = None
-            task.result = None
-            task.progress = None
             task.error = None
             task.config = config
             task.name = config["road_name"]
@@ -270,6 +301,10 @@ def start(project_id, task_id):
     payload = request.get_json() or {}
     if payload.get("timeline_confirmed") is not True:
         raise ValueError("请确认视频顺序、起始时间和换卡间隔")
+    if (task.result or {}).get("stale") and payload.get("resume"):
+        return jsonify(
+            message="配置已修改，旧结果和断点不适用；请核对分段区域后重新运行"
+        ), 409
     service.validate_config(task.config, require_regions=True)
     service.verify_manifest(task.config, task.manifest)
     service.validate_camera_coverage(task.config, task.manifest)
@@ -683,15 +718,13 @@ def review_worker(app, review_id, stop):
             check_cancel()
             review.status = "running"
             db.session.commit()
-            from inference_manager import InferenceManager
+            from services.road_survey_models import load_survey_model
             from services.road_survey_review import generate_review
 
             snapshot = review.snapshot
             config = snapshot["config"]
             task = db.session.get(RoadSurveyTask, review.task_id)
-            model = InferenceManager(task.project_id).load_model(
-                "system", config.get("system_model", "best.pt"), prefer_engine=False
-            )
+            model = load_survey_model(task.project_id, config)
             missing = [
                 name
                 for name in model.names.values()
@@ -798,11 +831,9 @@ def camera_worker(
                 )
             if execution != "thread":
                 raise ValueError("ROAD_SURVEY_EXECUTION 仅支持 thread 或 process")
-            from inference_manager import InferenceManager
+            from services.road_survey_models import load_survey_model
 
-            model = InferenceManager(project_id).load_model(
-                "system", config.get("system_model", "best.pt"), prefer_engine=False
-            )
+            model = load_survey_model(project_id, config)
             check_cancel()
             missing = [
                 name

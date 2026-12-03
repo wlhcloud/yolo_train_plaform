@@ -127,7 +127,7 @@
                 </ul>
 
                 <!-- 新增iframe容器：用于承载切换后的iframe内容，初始化隐藏（切换后显示） -->
-                <div id="iframeContainer" 
+                <div id="iframeContainer"
                         ms-include-src="PageCodeRdm" data-include-rendered='Temprender'
                     style="width: 100%;
     padding-top: 10px;
@@ -143,6 +143,7 @@
 
     {% block extra_js %}
     <script src="/static/js/avalon/avalon1.4.js"></script>
+    <script src="/static/js/image_paste_upload.js?v=1"></script>
     <script>
 
         var model = avalon.define({
@@ -151,7 +152,7 @@
 		PageCodeRdm: "/static/js/avalon/Loading.html", //需要加载的模板
 		rdm: Math.random(), //随机数
 		Temprender: function() {
-			
+
 		} //组件加载完成事件
         });
 	avalon.ready(function() {
@@ -162,17 +163,17 @@
             screenshotTab(defaultTab);
         }
 	});
-        
+
 
         /**
          * Tab切换函数：实现Tab高亮+对应iframe加载
          * @param {HTMLElement} tabLink - 点击的Tab标签a元素（通过this传递）
          */
         function screenshotTab(tabLink) {
-            
+
             // 阻止a标签默认跳转行为
-            event.preventDefault();
-            
+            window.event?.preventDefault();
+
             const iframeUrl = tabLink.dataset.iframeUrl;
             localStorage.setItem("tabid",tabLink.getAttribute("id"));
             model.PageCodeRdm = iframeUrl;

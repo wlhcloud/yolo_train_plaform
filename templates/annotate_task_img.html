@@ -7,6 +7,11 @@
 <script src="/static/js/bootstrap.bundle.min.js"></script>
 {% block extra_css %}
 <style>
+    .annotation-label-select { max-width: 160px; }
+    .annotation-item.annotation-selected {
+        outline: 3px solid #0d6efd;
+        background-color: #e7f1ff;
+    }
     .annotation-container {
         max-width: 100%;
         overflow: hidden;
@@ -367,9 +372,9 @@
                 });
 
                 // 当对象被选中时
-                canvas.on('selection:created', function (e) {
-                    // 如果选择了矩形，可以进行修改
-                });
+                canvas.on('selection:created', syncAnnotationSelection);
+                canvas.on('selection:updated', syncAnnotationSelection);
+                canvas.on('selection:cleared', syncAnnotationSelection);
 
                 // 等待背景图片加载完成
                 setTimeout(() => {
@@ -684,10 +689,12 @@
             }
 
             const annotationElement = document.createElement('div');
-            annotationElement.className = 'd-flex justify-content-between align-items-center mb-2 p-2 border rounded';
+            annotationElement.className = 'annotation-item d-flex justify-content-between align-items-center mb-2 p-2 border rounded';
             annotationElement.style.borderLeft = `4px solid ${label.color}`;
             // 为每个标注元素添加唯一ID，便于删除
             annotationElement.id = `annotation-${index}`;
+            annotationElement.annotationObject = annotations[index];
+            annotationElement.addEventListener('click', () => selectAnnotationObject(annotations[index]));
 
             annotationElement.innerHTML = `
             <div>
@@ -695,13 +702,35 @@
                 <small>位置: (${pixelLeft}, ${pixelTop})</small><br>
                 <small>尺寸: ${pixelWidth}px × ${pixelHeight}px</small>
             </div>
-            <button class="btn btn-sm btn-outline-danger" onclick="deleteAnnotation(${index})">
+            <button class="btn btn-sm btn-outline-danger" aria-label="删除第${index + 1}个${label.name}标注框">
                 <i class="fas fa-trash"></i>
             </button>
         `;
 
+            const labelSelect = document.createElement('select');
+            labelSelect.className = 'form-select form-select-sm mt-1 annotation-label-select';
+            labelSelect.setAttribute('aria-label', `修改第${index + 1}个标注框车型`);
+            labels.forEach(optionLabel => {
+                const option = document.createElement('option');
+                option.value = optionLabel.id;
+                option.textContent = optionLabel.name;
+                option.selected = optionLabel.id === ann.label_id;
+                labelSelect.appendChild(option);
+            });
+            labelSelect.addEventListener('click', event => event.stopPropagation());
+            labelSelect.addEventListener('change', () => {
+                changeAnnotationLabel(annotations[index], labelSelect.value);
+            });
+            annotationElement.querySelector('div').appendChild(labelSelect);
+
+            annotationElement.querySelector('button').addEventListener('click', event => {
+                event.stopPropagation();
+                deleteAnnotation(annotations[index]);
+            });
             annotationsList.appendChild(annotationElement);
         });
+
+        syncAnnotationSelection();
 
         // 更新切换按钮文字
         const toggleBtn = document.getElementById('toggleAnnotationsBtn');
@@ -710,16 +739,73 @@
         }
     }
 
-    // 删除标注
-    function deleteAnnotation(index) {
-        const objects = canvas.getObjects().filter(obj => obj.type === 'rect');
-        if (index < objects.length) {
-            // 从画布上移除标注
-            canvas.remove(objects[index]);
-            // 实时更新标注列表
-            updateAnnotationsList();
+    // Bind list rows to Fabric objects, never their mutable stacking indices.
+    function syncAnnotationSelection() {
+        const active = canvas ? canvas.getActiveObjects() : [];
+        document.querySelectorAll('#annotationsList .annotation-item').forEach(row => {
+            const selected = active.includes(row.annotationObject);
+            row.classList.toggle('annotation-selected', selected);
+            row.setAttribute('aria-current', selected ? 'true' : 'false');
+        });
+    }
+
+    function selectAnnotationObject(object) {
+        if (!canvas || !canvas.getObjects().includes(object)) return;
+        canvas.setActiveObject(object);
+        canvas.requestRenderAll();
+        syncAnnotationSelection();
+        const scrollToRow = () => {
+            const row = Array.from(document.querySelectorAll('#annotationsList .annotation-item'))
+                .find(item => item.annotationObject === object);
+            if (row) row.scrollIntoView({ block: 'nearest' });
+        };
+        const tab = document.getElementById('annotations-tab');
+        if (tab && !tab.classList.contains('active')) {
+            tab.addEventListener('shown.bs.tab', scrollToRow, { once: true });
+            tab.click();
+        } else {
+            scrollToRow();
         }
     }
+
+    function changeAnnotationLabel(object, labelId) {
+        if (!canvas || !canvas.getObjects().includes(object)) return;
+        const label = labels.find(item => item.id === Number(labelId));
+        if (!label) return;
+        object.set({
+            labelId: label.id,
+            labelName: label.name,
+            stroke: label.color,
+            fill: label.color + '33'
+        });
+        canvas.setActiveObject(object);
+        canvas.requestRenderAll();
+        updateAnnotationsList();
+        selectAnnotationObject(object);
+    }
+
+    function deleteAnnotation(object) {
+        if (!canvas || !canvas.getObjects().includes(object)) return;
+        canvas.discardActiveObject();
+        canvas.remove(object);
+        canvas.requestRenderAll();
+        updateAnnotationsList();
+    }
+
+    document.addEventListener('keydown', function (event) {
+        if (event.key !== 'Backspace' || event.defaultPrevented || event.isComposing
+            || event.ctrlKey || event.altKey || event.metaKey || !canvas) return;
+        const target = event.target;
+        if ((target instanceof Element && (target.closest('input, textarea, select, [role="textbox"]')
+            || target.isContentEditable)) || document.querySelector('.modal.show')) return;
+        const selected = canvas.getActiveObjects().filter(object => object.type === 'rect');
+        if (!selected.length) return;
+        event.preventDefault();
+        canvas.discardActiveObject();
+        canvas.remove(...selected);
+        canvas.requestRenderAll();
+        updateAnnotationsList();
+    });
 
     // 保存标注
     function saveAnnotations() {
@@ -1022,17 +1108,25 @@
         const projectAiSwitch = document.getElementById('projectAiAssistSwitch');
 
         // 检查项目是否开启AI辅助标注
-        if (!projectAiSwitch.checked) {
+        if (isAutomatic && (!projectAiSwitch || !projectAiSwitch.checked)) {
+            return;
+        }
+
+        if (isAutomatic && canvas && canvas.getObjects().some(object => object.type === 'rect')) {
             return;
         }
 
         // 检查图片是否已加载
         if (!canvas || !canvas.backgroundImage) {
             if (!isAutomatic) {
-                console.log('图片未加载完成，等待加载...');
+                layer.msg('图片尚未加载完成，请稍后重试');
             }
             return;
         }
+
+        const detectButton = document.getElementById('manualAiDetect');
+        if (detectButton && detectButton.disabled) return;
+        if (detectButton) detectButton.disabled = true;
 
         // 显示识别状态
         if (aiAssistStatus) {
@@ -1067,28 +1161,29 @@
                 if (data.success) {
                     // 处理检测结果
                     if (data.detections && data.detections.length > 0) {
-                        addAIDetections(data.detections);
+                        const added = addAIDetections(data.detections);
                         if (!isAutomatic) {
-                            console.log(`AI识别完成！检测到 ${data.detections.length} 个目标`);
+                            layer.msg(added ? `AI识别完成，新增 ${added} 个标注框` : '模型返回了目标，但没有匹配到项目车型标签');
                         }
                     } else {
                         if (!isAutomatic) {
-                            console.log('AI未能识别到任何目标');
+                            layer.msg('AI识别完成，未检测到目标');
                         }
                     }
                 } else {
                     if (!isAutomatic) {
-                        console.error('AI识别失败: ' + (data.message || '未知错误'));
+                        layer.msg('AI识别失败：' + (data.message || '未知错误'));
                     }
                 }
             })
             .catch(error => {
                 console.error('Error running AI detection:', error);
                 if (!isAutomatic) {
-                    console.error('AI识别时出错，请稍后再试');
+                    layer.msg('AI识别请求失败，请稍后重试');
                 }
             })
             .finally(() => {
+                if (detectButton) detectButton.disabled = false;
                 // 隐藏识别状态
                 if (aiAssistStatus) {
                     aiAssistStatus.style.display = 'none';
@@ -1137,6 +1232,7 @@
 
     // 添加AI检测结果到画布
     function addAIDetections(detections) {
+        let added = 0;
         console.log('Canvas dimensions:', canvas.width, 'x', canvas.height);
 
         detections.forEach(detection => {
@@ -1206,10 +1302,13 @@
                 hasControls: true,
                 hasBorders: true,
                 selectable: true,
-                labelId: label.id
+                labelId: label.id,
+                labelName: label.name
             });
 
+            rect.on('mousedown', function () { selectAnnotationObject(this); });
             canvas.add(rect);
+            added += 1;
         });
 
         canvas.renderAll();
@@ -1217,7 +1316,8 @@
 
         // AI检测完成后自动保存到数据库
         console.log('AI检测完成，自动保存标注到数据库...');
-        autoSaveAIDetections();
+        if (added) autoSaveAIDetections();
+        return added;
     }
 
     // 自动保存AI检测结果到数据库

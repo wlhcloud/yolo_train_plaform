@@ -37,7 +37,11 @@ def render_preview(
         labels.append((int(polygon[0][0]), max(0, int(polygon[0][1])), role))
         if region.get("mode") == "line" and len(region.get("line", [])) == 2:
             a, b = np.rint(np.asarray(region["line"]) * [w, h]).astype(np.int32)
-            cv2.line(image, tuple(a), tuple(b), color, 2)
+            cv2.line(image, tuple(a), tuple(b), (251, 64, 224), 3)
+            labels.append((int(a[0]), max(30, int(a[1]) - 24), f"{role}计数线"))
+            if len(region.get("arrow", [])) == 2:
+                start, end = np.rint(np.asarray(region["arrow"]) * [w, h]).astype(np.int32)
+                cv2.arrowedLine(image, tuple(start), tuple(end), (255, 255, 255), 3, tipLength=0.2)
     for track in tracks:
         x1, y1, x2, y2, tid, confidence, category, *_ = track
         a, b = (

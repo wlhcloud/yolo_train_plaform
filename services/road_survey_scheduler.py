@@ -162,8 +162,11 @@ def predict_with_backoff(model, frames, image_size, state):
     while offset < len(frames):
         count = min(state["batch_size"], len(frames) - offset)
         try:
+            options = {}
+            if state.get("confidence") is not None:
+                options["conf"] = state["confidence"]
             predicted = model.predict(
-                frames[offset : offset + count], imgsz=image_size, verbose=False
+                frames[offset : offset + count], imgsz=image_size, verbose=False, **options
             )
         except RuntimeError as error:
             import torch

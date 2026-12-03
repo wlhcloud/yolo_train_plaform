@@ -186,7 +186,10 @@ def generate_review(
     progress=lambda value: None,
     check_cancel=lambda: None,
 ):
-    from boxmot import ByteTrack
+    from services.road_survey_tracking import create_tracker, tracking_settings
+    from services.road_survey_checkpoint import compact_retired_tracks
+
+    tracking = tracking_settings(config)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,14 +200,18 @@ def generate_review(
     height = max(2, round(first["height"] * width / first["width"] / 2) * 2)
     writer = ReviewWriter(temporary, start, end, width, height)
     blank = gap_frame(width, height)
-    counter = survey.RegionCounter(source["regions"], config["class_mapping"])
+    from services.road_survey_regions import regions_for_file, segment_for_file
+
+    counter = survey.RegionCounter(
+        regions_for_file(source, stream["files"], 0), config["class_mapping"]
+    )
     counts = {role: {} for role in survey.ROAD_TYPES}
     events, coverage = [], []
     warmup = max(stream["files"][0]["start"], start - 10)
     tracker, previous_end = None, None
     success = False
     try:
-        for item in stream["files"]:
+        for file_index, item in enumerate(stream["files"]):
             begin, finish = max(warmup, item["start"]), min(end, item["end"])
             if finish <= begin:
                 continue
@@ -212,18 +219,21 @@ def generate_review(
             stat = Path(item["path"]).stat()
             if stat.st_size != item["size"] or stat.st_mtime_ns != item["mtime_ns"]:
                 raise ValueError("视频文件已变化，请重新扫描后再抽查")
-            if tracker is None or begin - previous_end > 0.1:
-                tracker = ByteTrack(
-                    track_thresh=0.5,
-                    track_buffer=30,
-                    match_thresh=0.8,
-                    frame_rate=max(1, round(item["fps"])),
-                )
+            active_segment = segment_for_file(source, stream["files"], file_index)
+            active_regions = active_segment["regions"]
+            region_changed = counter.regions != active_regions or (
+                file_index > 0
+                and segment_for_file(source, stream["files"], file_index - 1).get("id")
+                != active_segment.get("id")
+            )
+            counter.regions = active_regions
+            if tracker is None or region_changed or begin - previous_end > 0.1:
+                tracker = create_tracker(config, item["fps"])
                 counter.previous.clear()
                 counter.counted.clear()
             writer.write_until(max(start, begin), blank)
             image_size, batch_size = survey.inference_settings(config, item)
-            batch_state = {"batch_size": batch_size}
+            batch_state = {"batch_size": batch_size, "confidence": tracking["confidence"]}
             batch, times, last_image = [], [], None
 
             def infer():
@@ -237,6 +247,7 @@ def generate_review(
                     tracks = tracker.update(
                         result.boxes.data.detach().cpu().numpy(), result.orig_img
                     )
+                    compact_retired_tracks(tracker)
                     for event in counter.consume(
                         tracks, item["width"], item["height"], timestamp, model.names
                     ):
@@ -257,11 +268,11 @@ def generate_review(
                             last_image = render_preview(
                                 result.orig_img,
                                 tracks,
-                                source["regions"],
+                                active_regions,
                                 model.names,
                                 totals,
                                 timestamp,
-                                stream["direction"],
+                                f"{stream['direction']} · {active_segment['name']}",
                                 as_array=True,
                             )
                             writer.write_until(timestamp, last_image, inclusive=True)
